@@ -17,6 +17,7 @@ from aie.helpers.taplib import TensorAccessSequence, TensorTiler2D
 dtype_map = {
     "bf16": bfloat16,
     "i8": np.int8,
+    "i4": np.int8,
     "i16": np.int16,
     "f32": np.float32,
     "i32": np.int32,
@@ -26,6 +27,7 @@ microkernel_mac_dim_map = {
     "npu": {
         "bf16": (4, 8, 4),
         "i8": (4, 8, 8),
+        "i4": (4, 8, 8),
         "i16": (4, 4, 4),
     },
     "npu2": {
@@ -35,6 +37,7 @@ microkernel_mac_dim_map = {
             False: (4, 8, 8),
         },
         "i8": (8, 8, 8),
+        "i4": (8, 8, 8),
         "i16": (4, 4, 8),
     },
 }
@@ -52,12 +55,12 @@ def main():
     argparser.add_argument("-k", type=int, default=64)
     argparser.add_argument("-n", type=int, default=32)
     argparser.add_argument(
-        "--dtype_in", type=str, choices=["bf16", "i8", "i16"], default="i16"
+        "--dtype_in", type=str, choices=["bf16", "i8", "i4", "i16"], default="i16"
     )
     argparser.add_argument(
         "--dtype_out",
         type=str,
-        choices=["bf16", "i8", "i16", "f32", "i32"],
+        choices=["bf16", "i8", "i4", "i16", "f32", "i32"],
         default="i32",
     )
     argparser.add_argument("--b-col-maj", type=int, choices=[0, 1], default=0)
@@ -156,22 +159,28 @@ def my_matmul(
     # Define tensor types
     A_ty = np.ndarray[(M * K,), np.dtype[dtype_in]]
     B_ty = np.ndarray[(K * N,), np.dtype[dtype_in]]
-    C_ty = np.ndarray[(M * N,), np.dtype[dtype_out]]
+    c_out_np = np.dtype[np.int8] if dtype_out_str == "i4" else np.dtype[dtype_out]
+    c_acc_np = np.dtype[np.int32] if dtype_out_str == "i4" else np.dtype[dtype_out]
+    c_ty_out = np.ndarray[(m, n), c_out_np]
+    c_ty_acc = np.ndarray[(m, n), c_acc_np]
     a_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
     b_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
-    c_ty = np.ndarray[(m, n), np.dtype[dtype_out]]
 
     # AIE Core Function declarations
     func_type = "" if vectorized else "scalar_"
+    zero_suffix = "i32" if dtype_out_str == "i4" else dtype_out_str
     zero_kernel = Kernel(
-        f"zero_{func_type}{dtype_out_str}", f"mm_{m}x{k}x{n}.o", [c_ty]
+        f"zero_{func_type}{zero_suffix}", f"mm_{m}x{k}x{n}.o", [c_ty_acc]
     )
-    matmul_vectorized_func_name = f"matmul_{dtype_in_str}_{dtype_out_str}"
+    matmul_out_suffix = "i32" if dtype_out_str == "i4" else dtype_out_str
+    matmul_vectorized_func_name = f"matmul_{dtype_in_str}_{matmul_out_suffix}"
     matmul_kernel = Kernel(
         matmul_vectorized_func_name,
         f"mm_{m}x{k}x{n}.o",
-        [a_ty, b_ty, c_ty],
+        [a_ty, b_ty, c_ty_acc],
     )
+    if dtype_out_str == "i4":
+        quantize_kernel = Kernel("quantize_i32_i4", f"mm_{m}x{k}x{n}.o", [c_ty_acc, c_ty_out])
 
     # AIE-array data movement with object fifos
     # Input A
@@ -192,31 +201,64 @@ def my_matmul(
     memB = inB.cons().forward(name="memB", dims_to_stream=b_dims)
 
     # Output C
-    memC = ObjectFifo(c_ty, name="memC")
+    if dtype_out_str == "i4":
+        memC_acc = ObjectFifo(c_ty_acc, name="memC_acc")
+        memC = ObjectFifo(c_ty_out, name="memC_i4")
+    else:
+        memC = ObjectFifo(c_ty_out, name="memC")
     c_dims = None
     if vectorized:
         c_dims = [(m // r, r * n), (r, t), (n // t, r * t), (t, 1)]
     outC = memC.cons().forward(name="outC", dims_to_stream=c_dims)
 
     # Task each core will run
-    def core_fn(of_a, of_b, of_c, zero, matmul):
+    def core_fn(of_a, of_b, of_c, zero, matmul, of_c_acc_prod=None, of_c_acc_cons=None, quantize=None):
         for _ in range_(tiles) if tiles > 1 else range(1):  # issue #1547
-            elem_out = of_c.acquire(1)
-            zero(elem_out)
+            if dtype_out_str == "i4":
+                elem_out_acc = of_c_acc_prod.acquire(1)
+                zero(elem_out_acc)
+            else:
+                elem_out = of_c.acquire(1)
+                zero(elem_out)
 
             # issue #1547
             for _ in range_(K_div_k) if K_div_k > 1 else range(1):
                 elem_in_a = of_a.acquire(1)
                 elem_in_b = of_b.acquire(1)
-                matmul(elem_in_a, elem_in_b, elem_out)
+                if dtype_out_str == "i4":
+                    matmul(elem_in_a, elem_in_b, elem_out_acc)
+                else:
+                    matmul(elem_in_a, elem_in_b, elem_out)
                 of_a.release(1)
                 of_b.release(1)
-            of_c.release(1)
+            if dtype_out_str == "i4":
+                elem_out_i4 = of_c.acquire(1)
+                quantize(elem_out_acc, elem_out_i4)
+                of_c_acc_prod.release(1)
+                of_c.release(1)
+            else:
+                of_c.release(1)
 
     # Create worker from task
-    worker = Worker(
-        core_fn, [memA.cons(), memB.cons(), memC.prod(), zero_kernel, matmul_kernel], stack_size=0xD00
-    )
+    if dtype_out_str == "i4":
+        worker = Worker(
+            core_fn,
+            [
+                memA.cons(),
+                memB.cons(),
+                memC.prod(),
+                zero_kernel,
+                matmul_kernel,
+                memC_acc.prod(),
+                memC_acc.cons(),
+                quantize_kernel,
+            ],
+            stack_size=0xD00,
+        )
+    else:
+        worker = Worker(
+            core_fn, [memA.cons(), memB.cons(), memC.prod(), zero_kernel, matmul_kernel], stack_size=0xD00
+        )
 
     # only do 4 tile rows at a time before synchronizing, so we can reuse BDs
     rows_per_block = 4
@@ -238,6 +280,7 @@ def my_matmul(
 
     # Runtime operations to move data to/from the AIE-array
     rt = Runtime()
+    C_ty = np.ndarray[(M * N,), c_out_np]
     with rt.sequence(A_ty, B_ty, C_ty) as (A, B, C):
         rt.enable_trace(trace_size, workers=[worker])
         rt.start(worker)

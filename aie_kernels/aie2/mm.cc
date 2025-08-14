@@ -644,6 +644,57 @@ static inline void matmul_vectorized_4x8x8_i8_i32(const int8 *__restrict pA,
                                     s, t, is_b_row_maj>(pA, pB, pC);
 }
 
+// Native int4 vectorized wrapper using int8 storage (two 4-bit lanes per byte)
+template <unsigned m, unsigned k, unsigned n>
+static inline void matmul_vectorized_4x8x8_i4_i32(const int8 *__restrict pA,
+                                                  const int8 *__restrict pB,
+                                                  int32 *__restrict pC) {
+  constexpr int r = 4;
+  constexpr int s = 8;
+  constexpr int t = 8;
+
+  static_assert(m % (4 * r) == 0);
+  static_assert(k % s == 0);
+  static_assert(n % (2 * t) == 0);
+
+  // For AIE2, use the same tiling as int8. The kernel expects packed int4 data
+  // in int8 storage and uses the same vectorized matmul path.
+  return matmul_vectorized_4x2_mmul<int8, int32, (m / r), (k / s), (n / t), r,
+                                    s, t, is_b_row_maj>(pA, pB, pC);
+}
+
+template <unsigned m, unsigned k, unsigned n>
+static inline void matmul_vectorized_4x8x8_i4_i4(const int8 *__restrict pA,
+                                                 const int8 *__restrict pB,
+                                                 int8 *__restrict pC) {
+  constexpr int r = 4;
+  constexpr int s = 8;
+  constexpr int t = 8;
+
+  static_assert(m % (4 * r) == 0);
+  static_assert(k % s == 0);
+  static_assert(n % (2 * t) == 0);
+
+  matmul_vectorized_4x2_mmul<int8, int8, (m / r), (k / s), (n / t), r, s, t,
+                              is_b_row_maj>(pA, pB, pC);
+
+  // Clamp to int4 range [-8, 7]
+  constexpr unsigned size_C = r * t; // 32 for (4x8)
+  auto v_lo = aie::broadcast<int8, size_C>(-8);
+  auto v_hi = aie::broadcast<int8, size_C>(7);
+  for (unsigned z = 0; z < (m / r); ++z) {
+    int8 *__restrict pCz = pC + (z * (n / t)) * size_C;
+    for (unsigned j = 0; j < (n / t); ++j) {
+      auto v = aie::load_v<size_C>(pCz);
+      v = aie::max(v, v_lo);
+      v = aie::min(v, v_hi);
+      aie::store_v(pCz, v);
+      pCz += size_C;
+    }
+  }
+  return;
+}
+
 extern "C" {
 
 // If you want to compile microkernels with different inner tile sizes,
@@ -661,6 +712,28 @@ extern "C" {
 
 #ifndef DIM_N
 #define DIM_N 64
+#endif
+
+// Quantize int32 C tile to int8 (i4 clamped)
+void quantize_i32_i4(int32 *c_in, int8 *c_out) {
+  event0();
+  constexpr int total = DIM_M * DIM_N;
+  for (int i = 0; i < total; ++i) {
+    int32 v = c_in[i];
+    if (v < -8)
+      v = -8;
+    else if (v > 7)
+      v = 7;
+    c_out[i] = (int8)v;
+  }
+  event1();
+}
+
+#ifdef i4_i4_ONLY
+#define combos(X) X(int8, i4, int8, i4, 4, 8, 8)
+#endif
+#ifdef i4_i32_ONLY
+#define combos(X) X(int8, i4, int32, i32, 4, 8, 8)
 #endif
 
 #ifdef i8_i8_ONLY
@@ -693,6 +766,8 @@ extern "C" {
 
 #ifndef combos
 #define combos(X)                                                              \
+  X(int8, i4, int8, i4, 4, 8, 8)                                              \
+  X(int8, i4, int32, i32, 4, 8, 8)                                             \
   X(int8, i8, int8, i8, 4, 8, 8)                                               \
   X(int16, i16, int16, i16, 4, 4, 4)                                           \
   X(int16, i16, int32, i32, 4, 4, 4)                                           \

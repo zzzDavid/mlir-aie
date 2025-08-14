@@ -67,9 +67,20 @@ endif
 ifeq ($(dtype_in),i8)
 	dtype_in_cpp=int8_t
 endif
+ifeq ($(dtype_in),i4)
+	dtype_in_cpp=int8_t
+	dtype_acc_cpp=int32_t
+	extra_host_defines+=-DDTYPE_IN_IS_I4
+endif
 ifeq ($(dtype_out),i8)
 	dtype_out_cpp=int8_t
 	dtype_acc_cpp=int8_t
+endif
+ifeq ($(dtype_out),i4)
+	dtype_out_cpp=int8_t
+	# keep accumulator 32-bit for reference verification
+	dtype_acc_cpp=int32_t
+	extra_host_defines+=-DDTYPE_OUT_IS_I4
 endif
 
 target_suffix?=${M}x${K}x${N}
@@ -175,7 +186,7 @@ ${trace_xclbin_target}: ${trace_mlir_target} ${kernels:%=build/%.o}
 ${targetname}.exe: ${srcdir}/test.cpp ${srcdir}/../test.cpp ${srcdir}/../common.h
 	rm -rf _build
 	mkdir -p _build
-	cd _build && ${powershell} cmake -E env CXXFLAGS="-std=c++23 -ggdb -DDTYPE_IN=${dtype_in_cpp} -DDTYPE_OUT=${dtype_out_cpp} -DDTYPE_ACC=${dtype_acc_cpp}" \
+	cd _build && ${powershell} cmake -E env CXXFLAGS="-std=c++23 -ggdb -DDTYPE_IN=${dtype_in_cpp} -DDTYPE_OUT=${dtype_out_cpp} -DDTYPE_ACC=${dtype_acc_cpp} ${extra_host_defines}" \
 		cmake `${getwslpath} ${srcdir}/..` -D CMAKE_C_COMPILER=gcc-13 -D CMAKE_CXX_COMPILER=g++-13 -DTARGET_NAME=${targetname} -Dsubdir=${subdir}
 	cd _build && ${powershell} cmake --build . --config Release
 ifeq "${powershell}" "powershell.exe"

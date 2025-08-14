@@ -54,6 +54,10 @@ aie_py_src=${targetname}_iron.py
 endif
 
 KERNEL_DEFINES=-D${dtype_in}_${dtype_out}_ONLY -DDIM_M=${m} -DDIM_K=${k} -DDIM_N=${n}
+ifeq (${dtype_out}, i4)
+	# Accumulate in i32 and quantize to i4 at the end
+	KERNEL_DEFINES:=$(subst _i4_ONLY,_i32_ONLY,${KERNEL_DEFINES})
+endif
 ifeq (${b_col_maj}, 1)
 	KERNEL_DEFINES+=-DB_COL_MAJ
 endif

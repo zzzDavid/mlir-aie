@@ -19,6 +19,7 @@ from aie.helpers.dialects.ext.scf import _for as range_
 dtype_map = {
     "bf16": bfloat16,
     "i8": np.int8,
+    "i4": np.int8,
     "i16": np.int16,
     "f32": np.float32,
     "i32": np.int32,
@@ -28,6 +29,7 @@ microkernel_mac_dim_map = {
     "npu": {
         "bf16": (4, 8, 4),
         "i8": (4, 8, 8),
+        "i4": (4, 8, 8),
         "i16": (4, 4, 4),
     },
     "npu2": {
@@ -37,6 +39,7 @@ microkernel_mac_dim_map = {
             False: (4, 8, 8),
         },
         "i8": (8, 8, 8),
+        "i4": (8, 8, 8),
         "i16": (4, 4, 8),
     },
 }
@@ -54,12 +57,12 @@ def main():
     argparser.add_argument("-k", type=int, default=64)
     argparser.add_argument("-n", type=int, default=32)
     argparser.add_argument(
-        "--dtype_in", type=str, choices=["bf16", "i8", "i16"], default="i16"
+        "--dtype_in", type=str, choices=["bf16", "i8", "i4", "i16"], default="i16"
     )
     argparser.add_argument(
         "--dtype_out",
         type=str,
-        choices=["bf16", "i8", "i16", "f32", "i32"],
+        choices=["bf16", "i8", "i4", "i16", "f32", "i32"],
         default="i32",
     )
     argparser.add_argument("--b-col-maj", type=int, choices=[0, 1], default=0)
@@ -149,16 +152,23 @@ def my_matmul(
         def device_body():
             a_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
             b_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
-            c_ty = np.ndarray[(m, n), np.dtype[dtype_out]]
+            c_out_np = np.dtype[np.int8] if dtype_out_str == "i4" else np.dtype[dtype_out]
+            c_acc_np = np.dtype[np.int32] if dtype_out_str == "i4" else np.dtype[dtype_out]
+            c_ty_out = np.ndarray[(m, n), c_out_np]
+            c_ty_acc = np.ndarray[(m, n), c_acc_np]
 
             # AIE Core Function declarations
             func_type = "" if vectorized else "scalar_"
-            zero = external_func(f"zero_{func_type}{dtype_out_str}", inputs=[c_ty])
-            matmul_func_name = f"matmul_{func_type}{dtype_in_str}_{dtype_out_str}"
+            zero_suffix = "i32" if dtype_out_str == "i4" else dtype_out_str
+            zero = external_func(f"zero_{func_type}{zero_suffix}", inputs=[c_ty_acc])
+            matmul_out_suffix = "i32" if dtype_out_str == "i4" else dtype_out_str
+            matmul_func_name = f"matmul_{func_type}{dtype_in_str}_{matmul_out_suffix}"
             matmul = external_func(
                 matmul_func_name,
-                inputs=[a_ty, b_ty, c_ty],
+                inputs=[a_ty, b_ty, c_ty_acc],
             )
+            if dtype_out_str == "i4":
+                quantize = external_func("quantize_i32_i4", inputs=[c_ty_acc, c_ty_out])
 
             # Tile declarations
             shim_tile = tile(0, 0)
@@ -220,13 +230,17 @@ def my_matmul(
             object_fifo_link(inB, memB)
 
             # Output C
-            memC = object_fifo("memC", compute_tile2, mem_tile, 2, c_ty)
+            if dtype_out_str == "i4":
+                c_acc_buf = buffer(compute_tile2, c_ty_acc)
+                memC = object_fifo("memC_i4", compute_tile2, mem_tile, 2, c_ty_out)
+            else:
+                memC = object_fifo("memC", compute_tile2, mem_tile, 2, c_ty_out)
             outC = object_fifo(
                 "outC",
                 mem_tile,
                 shim_tile,
                 2,
-                c_ty,
+                c_ty_out,
                 (
                     [
                         (m // r, r * n),
@@ -256,26 +270,37 @@ def my_matmul(
                 for _ in range_(0xFFFFFFFF):
                     for _ in range_(tiles) if tiles > 1 else range(1):  # issue #1547
 
-                        elem_out = memC.acquire(ObjectFifoPort.Produce, 1)
-                        zero(elem_out)
+                        if dtype_out_str != "i4":
+                            elem_out = memC.acquire(ObjectFifoPort.Produce, 1)
+                            zero(elem_out)
+                        else:
+                            zero(c_acc_buf)
 
                         for _ in (
                             range_(K_div_k) if K_div_k > 1 else range(1)
                         ):  # issue #1547
                             elem_in_a = memA.acquire(ObjectFifoPort.Consume, 1)
                             elem_in_b = memB.acquire(ObjectFifoPort.Consume, 1)
-                            matmul(elem_in_a, elem_in_b, elem_out)
+                            if dtype_out_str != "i4":
+                                matmul(elem_in_a, elem_in_b, elem_out)
+                            else:
+                                matmul(elem_in_a, elem_in_b, c_acc_buf)
                             memA.release(ObjectFifoPort.Consume, 1)
                             memB.release(ObjectFifoPort.Consume, 1)
 
-                        memC.release(ObjectFifoPort.Produce, 1)
+                        if dtype_out_str != "i4":
+                            memC.release(ObjectFifoPort.Produce, 1)
+                        else:
+                            elem_out_i4 = memC.acquire(ObjectFifoPort.Produce, 1)
+                            quantize(c_acc_buf, elem_out_i4)
+                            memC.release(ObjectFifoPort.Produce, 1)
 
             # To/from AIE-array data movement
 
             @runtime_sequence(
                 np.ndarray[(A_sz,), np.dtype[dtype_in]],
                 np.ndarray[(B_sz,), np.dtype[dtype_in]],
-                np.ndarray[(C_sz,), np.dtype[dtype_out]],
+                np.ndarray[(C_sz,), c_out_np],
             )
             def sequence(A, B, C):
 

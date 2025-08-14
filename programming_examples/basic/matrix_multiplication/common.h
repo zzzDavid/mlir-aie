@@ -97,7 +97,12 @@ std::int16_t get_random<std::int16_t>() {
 
 template <>
 int8_t get_random<int8_t>() {
+#ifdef DTYPE_IN_IS_I4
+  // Values in range [-8, 7] to emulate int4
+  return (int8_t)((rand() % 16) - 8);
+#else
   return (int8_t)rand() % 0x100;
+#endif
 }
 
 template <>
@@ -120,7 +125,15 @@ void matmul(int M, int N, int K, const std::vector<Tin> A,
           running_sum += Tacc(A[row * K + k] * B[k + col * K]);
         }
       }
-      C[row * N + col] = Tout(running_sum);
+      Tacc val = running_sum;
+#ifdef DTYPE_OUT_IS_I4
+      // Saturate to int4 range [-8, 7]
+      if (val < -8)
+        val = -8;
+      else if (val > 7)
+        val = 7;
+#endif
+      C[row * N + col] = Tout(val);
     }
   }
 }
@@ -355,6 +368,15 @@ int verify(int M, int N, int K, std::vector<Tin> A, std::vector<Tin> B,
 
   std::vector<Tout> CRef(M * N);
   matmul<Tin, Tout, Tacc>(M, N, K, A, B, CRef, b_col_maj);
+  // Clamp reference if output is i4 emulated in int8
+#ifdef DTYPE_OUT_IS_I4
+  for (auto &v : CRef) {
+    if (v < -8)
+      v = -8;
+    else if (v > 7)
+      v = 7;
+  }
+#endif
 
   for (int row = 0; row < M; row++) {
     for (int col = 0; col < N; col++) {
